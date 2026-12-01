@@ -5,12 +5,13 @@ import streamlit as st
 import torch
 import torch.nn as nn
 from PIL import Image
+from huggingface_hub import hf_hub_download
 from torchvision import transforms
 
 
 ROOT_DIR = Path(__file__).resolve().parent
-MODEL_DIR = ROOT_DIR / "model"
 DATASET_DIR = ROOT_DIR / "dataset"
+MODEL_REPO_ID = "madhubalakumar0725/industrial-defect-vae-models"
 IMAGE_SIZE = 256
 LATENT_DIM = 128
 REFERENCE_SAMPLE_LIMIT = 64
@@ -160,14 +161,15 @@ def get_device() -> torch.device:
 
 
 @st.cache_resource(max_entries=1)
-def load_model(checkpoint_path: str, device_name: str) -> CNNVAE:
-    checkpoint = Path(checkpoint_path)
-    if not checkpoint.is_file():
-        raise FileNotFoundError(f"Model checkpoint not found: {checkpoint}")
-
+def load_model(checkpoint_name: str, device_name: str) -> CNNVAE:
+    checkpoint_path = hf_hub_download(
+        repo_id=MODEL_REPO_ID,
+        filename=checkpoint_name,
+        repo_type="model",
+    )
     model = CNNVAE()
     state_dict = torch.load(
-        checkpoint,
+        checkpoint_path,
         map_location="cpu",
         weights_only=True,
     )
@@ -199,8 +201,7 @@ def get_reference_threshold(
         )
         image_paths = [image_paths[index] for index in indices]
 
-    checkpoint_path = str(MODEL_DIR / checkpoint_name)
-    model = load_model(checkpoint_path, device_name)
+    model = load_model(checkpoint_name, device_name)
     device = torch.device(device_name)
     reference_scores: list[float] = []
 
@@ -302,17 +303,9 @@ if uploaded_file is not None:
     st.image(input_image, caption=f"Selected image · {selected_product}", width=320)
 
 if st.button("Analyze image", type="primary", disabled=uploaded_file is None):
-    checkpoint_path = MODEL_DIR / checkpoint_name
-    if not checkpoint_path.is_file():
-        st.error(
-            f"The {selected_product} model is missing. Expected checkpoint: "
-            f"`{checkpoint_path}`"
-        )
-        st.stop()
-
     device = get_device()
     with st.spinner(f"Analyzing with the {selected_product} model..."):
-        model = load_model(str(checkpoint_path), str(device))
+        model = load_model(checkpoint_name, str(device))
         image_tensor = IMAGE_TRANSFORM(input_image).unsqueeze(0).to(device)
         with torch.inference_mode():
             mean, _ = model.encoder(image_tensor)
