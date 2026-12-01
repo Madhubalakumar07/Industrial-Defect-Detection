@@ -1,4 +1,7 @@
+import json
+import math
 from pathlib import Path
+import sys
 
 import numpy as np
 import streamlit as st
@@ -11,6 +14,7 @@ from torchvision import transforms
 
 ROOT_DIR = Path(__file__).resolve().parent
 DATASET_DIR = ROOT_DIR / "dataset"
+CALIBRATION_PATH = ROOT_DIR / "calibration_thresholds.json"
 MODEL_REPO_ID = "madhubalakumar0725/industrial-defect-vae-models"
 IMAGE_SIZE = 256
 LATENT_DIM = 128
@@ -186,6 +190,30 @@ def image_score(anomaly_map: torch.Tensor) -> torch.Tensor:
 
 
 @st.cache_data(show_spinner=False)
+def load_calibration_thresholds() -> dict[str, float]:
+    if not CALIBRATION_PATH.is_file():
+        return {}
+
+    with CALIBRATION_PATH.open(encoding="utf-8") as calibration_file:
+        thresholds = json.load(calibration_file)
+    if not isinstance(thresholds, dict):
+        raise ValueError("Calibration thresholds must be a JSON object.")
+
+    validated_thresholds: dict[str, float] = {}
+    for category, threshold in thresholds.items():
+        if (
+            not isinstance(category, str)
+            or isinstance(threshold, bool)
+            or not isinstance(threshold, (int, float))
+            or not math.isfinite(threshold)
+            or threshold < 0
+        ):
+            raise ValueError(f"Invalid calibration threshold for {category!r}.")
+        validated_thresholds[category] = float(threshold)
+    return validated_thresholds
+
+
+@st.cache_data(show_spinner=False)
 def get_reference_threshold(
     category: str, checkpoint_name: str, device_name: str
 ) -> float | None:
@@ -222,6 +250,29 @@ def get_reference_threshold(
     return float(np.percentile(reference_scores, 99))
 
 
+def generate_calibration_thresholds() -> None:
+    device_name = str(get_device())
+    thresholds: dict[str, float] = {}
+    for product, (category, checkpoint_name) in PRODUCTS.items():
+        print(f"Calibrating {product}...")
+        threshold = get_reference_threshold(
+            category, checkpoint_name, device_name
+        )
+        if threshold is None:
+            raise FileNotFoundError(
+                f"Normal training images not found for {product}: "
+                f"{DATASET_DIR / category / 'train' / 'good'}"
+            )
+        thresholds[category] = threshold
+
+    temporary_path = CALIBRATION_PATH.with_suffix(".tmp")
+    with temporary_path.open("w", encoding="utf-8") as calibration_file:
+        json.dump(thresholds, calibration_file, indent=2)
+        calibration_file.write("\n")
+    temporary_path.replace(CALIBRATION_PATH)
+    print(f"Saved calibration thresholds to {CALIBRATION_PATH}")
+
+
 def make_heatmap(anomaly_map: np.ndarray) -> Image.Image:
     scale = max(float(np.percentile(anomaly_map, 99.5)), 1e-8)
     normalized = np.clip(anomaly_map / scale, 0.0, 1.0)
@@ -230,6 +281,11 @@ def make_heatmap(anomaly_map: np.ndarray) -> Image.Image:
     blue = np.clip(1.5 - np.abs(4 * normalized - 1), 0.0, 1.0)
     colors = np.stack((red, green, blue), axis=-1)
     return Image.fromarray((colors * 255).astype(np.uint8))
+
+
+if __name__ == "__main__" and "--calibrate" in sys.argv:
+    generate_calibration_thresholds()
+    raise SystemExit(0)
 
 
 st.set_page_config(
@@ -323,12 +379,17 @@ if st.button("Analyze image", type="primary", disabled=uploaded_file is None):
     st.markdown("---")
     st.markdown("### Inspection result")
     with st.spinner("Comparing against normal reference images..."):
-        threshold = get_reference_threshold(category, checkpoint_name, str(device))
+        threshold = load_calibration_thresholds().get(category)
+        if threshold is None:
+            threshold = get_reference_threshold(
+                category, checkpoint_name, str(device)
+            )
     if threshold is None:
         st.info(
-            f"Anomaly score: **{score:.4f}**. No normal training images were found "
-            "for this product, so an automatic pass/defect threshold is unavailable. "
-            "Use the heatmap as a visual review aid."
+            f"Anomaly score: **{score:.4f}**. No calibration threshold is available "
+            f"for {selected_product}. Run `py -3 app.py --calibrate` with the "
+            "training dataset available, then include the generated "
+            "`calibration_thresholds.json` when deploying."
         )
     elif score > threshold:
         st.error(
